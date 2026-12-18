@@ -1,8 +1,10 @@
 # buns
 
-AI-assisted security assessment platform for web applications. buns runs OWASP ZAP and a set of controlled cURL probes against an authorised target, has a language model (DeepSeek) explain and rate each result, and requires a human assessor to confirm or reject every finding against the raw HTTP evidence before it can appear in the PDF report.
+AI-assisted security assessment platform for web applications. buns runs OWASP ZAP and a set of controlled cURL probes against an authorised target, sends sanitised evidence to **DeepSeek** (`deepseek-chat` by default, with a built-in `offline-rules` fallback) to explain and rate each result, and requires a human assessor to confirm or reject every finding against the raw HTTP evidence before it can appear in the PDF report.
 
-Built for CS24-4755 by Agsoy, Alves and Morales. The assessed application is [OWASP Juice Shop](https://github.com/juice-shop/juice-shop) running in a local container.
+> **Authorization notice:** Only scan systems you have permission to test. `buns` enforces a host allow-list (`BUNS_ALLOWED_HOSTS`) and per-request scope rules (`backend/app/scope.py`) so probes and ZAP scans stay inside an authorised local target.
+
+Built for **CS24-4755** by **Agsoy**, **Alves**, and **Morales**. The primary assessed target is [OWASP Juice Shop](https://github.com/juice-shop/juice-shop) running locally.
 
 ```
 React + Vite  ──>  FastAPI ──> scope check ──> OWASP ZAP (spider, passive, active)
@@ -12,6 +14,30 @@ React + Vite  ──>  FastAPI ──> scope check ──> OWASP ZAP (spider, pa
                      ├──> sanitiser ──> DeepSeek API (analysis, remediation)
                      └──> ReportLab PDF (confirmed findings only)
 ```
+
+## Team & contributions
+
+Most existing commits in this repository were created under the shared `"buns team"` git identity. Individual responsibilities were:
+
+- **Agsoy** — **Software engineering and integration:** Translated the project documentation into the working `buns` platform: FastAPI backend and scan orchestration, OWASP ZAP client and controlled cURL probes, pre-AI sanitiser, CVSS v3.1 scoring, DeepSeek client and offline-rules fallback, ReportLab PDF report generator, React + TypeScript UI, Docker/portable setups, and automated test suite.
+- **Morales** — **Documentation and specification:** Authored the project documentation and requirements used as the basis for building `buns`.
+- **Alves** — **Presentation:** Prepared and delivered the project presentation to the course instructor.
+
+## AI usage (DeepSeek and development assistance)
+
+- **DeepSeek at runtime:** When `DEEPSEEK_API_KEY` is configured, `buns` calls the DeepSeek API (`backend/app/ai/client.py`, `engine.py`, `prompts.py`) for two human-gated functions:
+  1. *Finding analysis (`analyse_finding`):* Explains each finding in plain language, describes its realistic impact, judges whether it looks like a true or false positive, and proposes a CVSS v3.1 base vector (the numeric score is always computed locally by `backend/app/cvss.py`).
+  2. *Remediation guidance (`remediate_finding`):* Triggered only after an assessor confirms a finding; produces root-cause context, concrete fix steps, a Node.js/Express code example, and a verification check.
+  - Before any DeepSeek call, `Sanitizer` (`backend/app/sanitize.py`) strips sensitive headers, JWTs, bearer tokens, passwords/secrets, emails, hashes, Luhn-valid card numbers, and non-loopback IPs. The Review screen's *Sent for analysis* tab shows the exact redacted JSON payload and redaction counts.
+  - When `DEEPSEEK_API_KEY` is empty, `buns` falls back to `offline-rules` (`backend/app/ai/offline.py`) and explicitly labels results as `Built-in rules` / `offline-rules`.
+- **Where AI helped build the project:** AI coding tools assisted **Agsoy** during development with scaffolding and drafting parts of the Python backend modules, React frontend pages, test suite, portable setup scripts, and documentation from Morales's specification. Agsoy directed the architecture, wired the components together, ran the scans against Juice Shop, and verified behaviour through the test suite.
+
+## Sample outputs
+
+Generated from a local assessment run against the included Juice Shop test stand-in (`backend/tests/fake_juice_shop.py`) using real `curl` probes and human confirmation by `Agsoy`:
+
+- [Review screen screenshot](docs/review-screen.png) — Evidence viewer, payload/match highlighting, CVSS v3.1 breakdown, remediation guidance, and assessor confirmation bar.
+- [Sample PDF report](docs/sample-report.pdf) — ReportLab PDF containing executive summary, scope & methodology, confirmed findings with masked HTTP evidence and Express remediation examples, and Appendix A of rejected candidates.
 
 ## Run it
 
@@ -74,6 +100,14 @@ If `DEEPSEEK_API_KEY` is empty, buns uses a built-in rules engine that maps each
 5. **Review.** Left: the request and response, with the payload and matched evidence highlighted. Right: the explanation, false-positive judgement and CVSS breakdown. *Sent for analysis* shows exactly what left the platform, after redaction. Enter your name, keep or change the severity, and confirm or reject. Changing the severity or rejecting requires a note.
 6. **Remediation** is generated as soon as a finding is confirmed and appears under the analysis.
 7. **Reports.** Generate the PDF. It contains confirmed findings only; rejected ones are listed in an appendix with the reason.
+
+## Example finding walkthrough (start to finish)
+
+Using **Login bypass with SQL injection in email field** (`POST /rest/user/login`, see [docs/review-screen.png](docs/review-screen.png) and `BUNS-006` in [docs/sample-report.pdf](docs/sample-report.pdf)):
+
+1. **How it was found.** During a scan, `probe_login_sqli` in `backend/app/tools/probes.py` checks `POST /rest/user/login` against `scope.check` (`backend/app/scope.py`), then sends `{"email": "' OR 1=1--", "password": "buns-probe"}` via `curl` (no shell). When the target responds with HTTP `200` and `"token"` in the JSON body, `buns` records a candidate finding mapped to `CWE-89`, `A03:2021 Injection`, and `WSTG-INPV-05`. (If OWASP ZAP also flags the same endpoint/parameter, `dedupe` keeps the cURL finding because it includes the working token-issuing exchange.)
+2. **How it was confirmed.** Before triage, `Sanitizer` (`backend/app/sanitize.py`) replaces the password field and returned JWT with `[REDACTED]` and `[JWT]` (visible in *Sent for analysis*). DeepSeek—or `offline-rules` when no key is set—explains the flaw and proposes the CVSS v3.1 vector `CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N`, which `backend/app/cvss.py` scores as **9.1 (Critical)**. In the Review screen (`frontend/src/pages/Review.tsx`), the assessor inspects the raw `POST` request and `200 OK` response, verifies with the *Reproduce with cURL* command that a real JWT is issued without a valid password, enters their name (`Agsoy`) and verification note, and clicks **Confirm finding**.
+3. **How to fix and verify it.** Confirmation triggers remediation generation (`remediate_finding`), which guides replacing string-interpolated SQL with parameterised queries (Sequelize `replacements` or `bind` parameters), validating input shape/length, and returning generic errors rather than database errors. To verify the fix, re-run the `POST /rest/user/login` request with `"' OR 1=1--"`—it must return HTTP `401` with no JWT issued.
 
 ## How the proposal maps to the code
 
@@ -185,6 +219,7 @@ backend/
   tests/
 frontend/
   src/pages/         Overview, Findings, Review, Targets, TargetDetail, ScanView, Reports
+docs/                review-screen.png, sample-report.pdf
 docker-compose.yml   juice-shop, zap, buns
 portable/            setup, start and stop scripts for running without Docker
 ```
