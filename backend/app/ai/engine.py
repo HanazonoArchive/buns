@@ -123,11 +123,20 @@ def validate_analysis(data: dict) -> dict[str, Any]:
     }
 
 
+def _step(raw: Any) -> dict[str, str]:
+    """Normalise a step to {"title", "detail"}; plain strings (older replies, built-in rules) become detail-only."""
+    if isinstance(raw, dict):
+        title = str(raw.get("title") or "").strip()[:120]
+        detail = str(raw.get("detail") or raw.get("description") or raw.get("text") or "").strip()[:900]
+        return {"title": title, "detail": detail}
+    return {"title": "", "detail": str(raw).strip()[:900]}
+
+
 def validate_remediation(data: dict) -> dict[str, Any]:
     steps = data.get("steps") or []
     if isinstance(steps, str):
         steps = [line.strip("-* ").strip() for line in steps.splitlines() if line.strip()]
-    steps = [str(s).strip() for s in steps if str(s).strip()][:12]
+    steps = [st for st in (_step(x) for x in steps) if st["title"] or st["detail"]][:8]
     if not steps:
         raise AIError("Remediation has no steps.")
     refs = data.get("references") or []
@@ -139,7 +148,7 @@ def validate_remediation(data: dict) -> dict[str, Any]:
         "code_language": _text(data, "code_language", 30) or "javascript",
         "code_example": _text(data, "code_example", 6000),
         "verification": _text(data, "verification", 600),
-        "references": [str(r)[:200] for r in refs][:8],
+        "references": [str(r).strip()[:200] for r in refs if str(r).strip()][:6],
     }
 
 
@@ -151,13 +160,23 @@ def _call(kind: str, payload: dict) -> dict:
     client = DeepSeekClient()
     try:
         if kind == "analysis":
-            return client.complete_json(prompts.ANALYSIS_SYSTEM, prompts.analysis_user(payload))
-        return client.complete_json(prompts.REMEDIATION_SYSTEM, prompts.remediation_user(payload))
+            return client.complete_json(prompts.ANALYSIS_SYSTEM, prompts.analysis_user(payload), max_tokens=3000)
+        # Steps plus a full code example: the longest reply, so the largest budget.
+        return client.complete_json(prompts.REMEDIATION_SYSTEM, prompts.remediation_user(payload), max_tokens=6000)
     finally:
         client.close()
 
 
 def analyse_finding(finding_id: int) -> None:
+    try:
+        _analyse_finding(finding_id)
+    finally:
+        from .. import notifier
+
+        notifier.safe_emit(notifier.on_analysis_done, finding_id)
+
+
+def _analyse_finding(finding_id: int) -> None:
     with session_scope() as db:
         f = db.get(Finding, finding_id)
         if f is None:
